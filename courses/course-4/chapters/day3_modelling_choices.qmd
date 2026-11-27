@@ -1,0 +1,1238 @@
+---
+title: "Biostatistics IV"
+subtitle: "Day 3 | Modelling choices and diagnostics"
+author: "Research School in Clinical Psychiatry"
+format:
+  revealjs:
+    theme: simple
+    slide-number: true
+    incremental: false
+    auto-animate: false
+    transition: none
+    width: 1280
+    height: 720
+    smaller: false
+    code-fold: false
+    embed-resources: true  # Bundle figures and supporting assets into one HTML
+    fig-align: center
+execute:
+  echo: false
+  warning: false
+  message: false
+editor: source
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(tidyverse)
+library(lme4)
+library(emmeans)
+
+steps <- readr::read_csv2("../data/steps_clean.csv", show_col_types = FALSE) |>
+  mutate(id = factor(id), trt = factor(trt))
+
+active_levels <- c("self-guided", "therapist-guided")
+active <- steps |>
+  filter(as.character(trt) %in% active_levels) |>
+  mutate(trt = factor(as.character(trt), levels = active_levels))
+
+# Weekly outcome: V1-V8, using the two active intervention groups.
+weekly <- active |>
+  pivot_longer(cols = matches("^lsas_v[1-8]$"),
+               names_to = "source", values_to = "lsas") |>
+  mutate(week = as.integer(str_remove(source, "lsas_v")),
+         week0 = week - 1,
+         visit = factor(week, levels = 1:8))
+
+# Post-treatment and follow-up outcomes. Screening is a covariate.
+fu <- active |>
+  pivot_longer(cols = c(lsas_post, lsas_fu6, lsas_fu12),
+               names_to = "source", values_to = "lsas") |>
+  mutate(visit_num = match(source, c("lsas_post", "lsas_fu6", "lsas_fu12")),
+         visit = factor(visit_num, levels = 1:3,
+                        labels = c("Post", "6 months", "12 months")),
+         time_years = c(0, 0.5, 1)[visit_num]) |>
+  arrange(id, visit_num)
+
+# Descriptive data: actual observed LSAS means and numbers at each visit.
+weekly_means <- weekly |>
+  group_by(trt, week) |>
+  summarise(mean_lsas = mean(lsas, na.rm = TRUE), n = sum(!is.na(lsas)), .groups = "drop")
+fu_means <- fu |>
+  group_by(trt, visit) |>
+  summarise(mean_lsas = mean(lsas, na.rm = TRUE), n = sum(!is.na(lsas)), .groups = "drop")
+
+# Compare alternative mean structures with the same random-intercept + slope structure.
+# ML is used because the fixed-effects specifications differ.
+m_week_linear <- lmer(lsas ~ trt * week0 + (1 + week0 | id),
+                      data = weekly, REML = FALSE)
+m_week_factor <- lmer(lsas ~ trt * visit + (1 + week0 | id),
+                      data = weekly, REML = FALSE,
+                      control = lmerControl(optimizer = "bobyqa",
+                                            optCtrl = list(maxfun = 100000)))
+
+pred_linear <- as.data.frame(emmeans(m_week_linear, ~ trt | week0,
+                                    at = list(week0 = 0:7))) |>
+  transmute(trt, week = week0 + 1, estimate = emmean,
+            model = "Linear time")
+pred_factor <- as.data.frame(emmeans(m_week_factor, ~ trt | visit)) |>
+  transmute(trt, week = as.integer(as.character(visit)), estimate = emmean,
+            model = "Categorical time")
+# Four fitted STEPS time models: identical population, covariates and random intercept + slope.
+weekly <- weekly |> mutate(after4 = pmax(0, week - 4))
+m_piecewise <- lmer(lsas ~ trt * (week0 + after4) + (1 + week0 | id),
+                    data = weekly, REML = FALSE)
+m_spline <- lmer(lsas ~ trt * splines::ns(week0, df = 3) + (1 + week0 | id),
+                 data = weekly, REML = FALSE)
+
+# For piecewise time the two numeric covariates must move together.
+# predict() uses exactly the intended week/after4 combinations.
+new_week <- tidyr::expand_grid(trt = factor(active_levels, levels = active_levels),
+                                week0 = 0:7) |>
+  mutate(week = week0 + 1,
+         after4 = pmax(0, week - 4))
+pred_piecewise <- new_week |>
+  mutate(estimate = predict(m_piecewise, newdata = new_week, re.form = NA),
+         model = "Piecewise linear") |>
+  select(trt, week, estimate, model)
+pred_spline <- new_week |>
+  mutate(estimate = predict(m_spline, newdata = new_week, re.form = NA),
+         model = "Natural spline") |>
+  select(trt, week, estimate, model)
+pred_week <- bind_rows(pred_linear, pred_piecewise, pred_spline, pred_factor) |>
+  mutate(model = factor(model, levels = c("Linear time", "Piecewise linear",
+                                           "Natural spline", "Categorical time")))
+
+# Model all weekly visits plus post, 6m, and 12m on one nominal time axis.
+# Assumption for teaching: V1 = week 0, post = 8 weeks after V1;
+# follow-ups are measured 26 and 52 weeks AFTER post-treatment.
+# Verify actual STEPS visit timing before using for substantive inference.
+all_visits <- active |>
+  pivot_longer(cols = c(matches("^lsas_v[1-8]$"), lsas_post, lsas_fu6, lsas_fu12),
+               names_to = "source", values_to = "lsas") |>
+  mutate(
+    visit_label = case_when(
+      source == "lsas_post" ~ "Post", source == "lsas_fu6" ~ "6m",
+      source == "lsas_fu12" ~ "12m",
+      TRUE ~ str_to_upper(str_remove(source, "lsas_"))
+    ),
+    # From V1 to post: 0, 1, ..., 7, 8; constant at 8 afterwards.
+    treatment_weeks = case_when(
+      str_detect(source, "^lsas_v[1-8]$") ~
+        as.numeric(str_remove(source, "lsas_v")) - 1,
+      source %in% c("lsas_post", "lsas_fu6", "lsas_fu12") ~ 8
+    ),
+    # From post onwards: 0 at treatment visits and post; then 26/52.
+    followup_weeks = case_when(
+      source == "lsas_fu6" ~ 26,
+      source == "lsas_fu12" ~ 52,
+      TRUE ~ 0
+    ),
+    time_weeks = treatment_weeks + followup_weeks
+  )
+all_means <- all_visits |>
+  group_by(trt, time_weeks, visit_label) |>
+  summarise(mean_lsas = mean(lsas, na.rm = TRUE), n = sum(!is.na(lsas)), .groups = "drop")
+
+# Neither full-course model adjusts for screening LSAS.
+# Same random effects in both models: patient-specific intercept,
+# treatment-phase slope, and follow-up slope. Fixed mean differs.
+# Complex random effects may yield singular fits; inspect isSingular().
+m_all_linear <- lmer(
+  lsas ~ trt * time_weeks +
+    (1 + treatment_weeks + followup_weeks | id),
+  data = all_visits, REML = FALSE)
+m_all_piece <- lmer(
+  lsas ~ trt * (treatment_weeks + followup_weeks) +
+    (1 + treatment_weeks + followup_weeks | id),
+  data = all_visits, REML = FALSE)
+
+# Predict at observed nominal visits; no patient-specific random effects.
+new_all <- tidyr::expand_grid(
+    trt = factor(active_levels, levels = active_levels),
+    time_weeks = sort(unique(all_visits$time_weeks))) |>
+  mutate(treatment_weeks = pmin(time_weeks, 8),
+         followup_weeks = pmax(0, time_weeks - 8))
+all_pred <- bind_rows(
+  new_all |> mutate(estimate = predict(m_all_linear, newdata = new_all,
+                                      re.form = NA), model = "One linear slope"),
+  new_all |> mutate(estimate = predict(m_all_piece, newdata = new_all,
+                                      re.form = NA), model = "Different slopes before/after post"))
+
+# 12-month treatment contrasts (both unadjusted for screening LSAS).
+get_12m <- function(model, label) {
+  at_values <- if ("time_weeks" %in% all.vars(formula(model))) {
+    list(time_weeks = 60, treatment_weeks = 8, followup_weeks = 52)
+  } else {
+    list(treatment_weeks = 8, followup_weeks = 52)
+  }
+  as.data.frame(summary(
+    pairs(emmeans(model, ~ trt, at = at_values), reverse = TRUE),
+    infer = c(TRUE, TRUE))) |>
+    mutate(model = label)
+}
+effects <- bind_rows(
+  get_12m(m_all_linear, "One linear slope"),
+  get_12m(m_all_piece, "Piecewise: treatment / follow-up"))
+
+# Three reproducible teaching simulations.
+# These are NOT STEPS observations.
+
+set.seed(2027)
+
+make_broken <- function(problem, n_id = 75) {
+
+  d <- tidyr::expand_grid(id = seq_len(n_id), time = 0:5) |>
+    mutate(
+      b0 = rep(rnorm(n_id, 0, 1.8), each = 6),
+      b1 = rep(rnorm(n_id, 0, 0.3), each = 6),
+      trt = factor(if_else(id <= n_id / 2, "A", "B")),
+      mu = 25 - 1.5 * time + 0.7 * (trt == "B")
+    )
+
+  # A: Nonlinear mean trajectory
+  if (problem == "nonlinear") {
+    d$mu <- d$mu + 0.9 * (d$time - 2.5)^2
+  }
+
+  # B: Nonconstant residual variance
+  sd_error <- if (problem == "unequal variance") {
+    0.7 + 0.75 * d$time
+  } else {
+    1.5
+  }
+
+  # C: Heavy-tailed residuals
+  error <- if (problem == "non-normal") {
+    1.5 * rt(nrow(d), df = 3) / sqrt(3)
+  } else {
+    rnorm(nrow(d), sd = sd_error)
+  }
+
+  d |>
+    mutate(
+      y = mu + b0 + b1 * time + error,
+      id = factor(id)
+    )
+}
+
+broken_a <- make_broken("nonlinear")
+broken_b <- make_broken("unequal variance")
+broken_c <- make_broken("non-normal")
+
+```
+
+## Intended learning outcome
+
+**Critically evaluate modelling choices**, such as modelling of time and covariance structure, and **perform model diagnostics** to assess whether model assumptions are fulfilled.
+
+
+## Two questions for today
+
+1. **Time:** What shape of change does the model assume?
+2. **Diagnostics:** What would make us question the model?
+
+
+## One dataset — several possible models
+
+We will use the **STEPS trial data**, first during treatment (V1–V8), then at **post-treatment, 6 and 12 months**.
+
+
+
+## Creating a dataset of weekly measures for the active groups {.smaller}
+
+```{r}
+#| echo: true
+#| eval: false
+# 1. Import and identify patients and treatment groups
+steps <- readr::read_csv2("../data/steps_clean.csv") |>
+  mutate(id = factor(id), trt = factor(trt))
+
+# 2. Keep the two active treatment groups
+active_levels <- c("self-guided", "therapist-guided")
+active <- steps |>
+  filter(as.character(trt) %in% active_levels) |>
+  mutate(trt = factor(as.character(trt), levels = active_levels))
+
+# 3. Reshape repeated LSAS assessments from wide to long
+weekly <- active |>
+  pivot_longer(matches("^lsas_v[1-8]$"),
+               names_to = "source", values_to = "lsas") |>
+  mutate(week = as.integer(str_remove(source, "lsas_v")),
+         week0 = week - 1,
+         visit = factor(week, levels = 1:8))
+```
+
+`steps` → `active` → `weekly` (V1–V8). Later, `all_visits` adds post-treatment and both follow-ups.
+
+
+## What does symptom change look like?
+
+```{r}
+#| label: observed-weekly
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show R code"
+#| fig-width: 10
+#| fig-height: 4.6
+#| out-width: "90%"
+
+
+weekly_means <- weekly |>
+  group_by(trt, week) |>
+  summarise(mean_lsas = mean(lsas, na.rm = TRUE), .groups = "drop")
+
+ggplot(weekly_means, aes(week, mean_lsas, color = trt)) +
+  geom_line(linewidth = 1.3) + geom_point(size = 3.2) +
+  scale_x_continuous(breaks = 1:8) +
+  labs(x = "Treatment visit", y = "Observed mean LSAS", color = NULL) +
+  theme_minimal(base_size = 19) +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+
+## Modelling time: four possibilities
+
+| Representation | What is assumed? |
+|:--|:--|
+| **Linear** | Constant change per unit time |
+| **Piecewise** | Different slopes before/after a knot |
+| **Spline** | Smooth nonlinear change |
+| **Categorical** | Separate mean at each scheduled visit |
+
+
+## Four time models fitted to STEPS
+
+```{r}
+#| label: four-fitted-time-models
+#| fig-width: 10
+#| fig-height: 5.2
+#| out-width: "94%"
+ggplot(pred_week, aes(week, estimate, color = trt, group = trt)) +
+  geom_line(linewidth = 1.05) + geom_point(size = 2.1) +
+  facet_wrap(~ model, nrow = 2) +
+  scale_x_continuous(breaks = c(1, 4, 8)) +
+  labs(x = "Treatment visit (V1–V8)", y = "Model-estimated mean LSAS", color = NULL) +
+  theme_minimal(base_size = 19) +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank()) + theme(strip.text = element_text(face = "bold"))
+```
+
+
+
+## What changes between these models? {.smaller}
+
+| Model | Assumption about the mean trajectory |
+|:--|:--|
+| **Linear** | Constant rate of change over time |
+| **Piecewise** | Rate of change can differ before and after V4 |
+| **Spline** | Rate of change can vary smoothly over time |
+| **Categorical** | Separate mean at each visit; no assumed shape |
+
+All four models allow different trajectories for each treatment group.
+
+Same random-effects structure: `(1 + week0 | id)`.
+
+**Question:** How much flexibility do we need to adequately 
+describe change over time?
+
+## Which part of the R formula changed? {.smaller}
+
+| Model | Fixed-effects formula |
+|:--|:--|
+| Linear | `trt * week0` |
+| Piecewise | `trt * (week0 + after4)` |
+| Spline | `trt * splines::ns(week0, df = 3)` |
+| Categorical | `trt * visit` |
+
+```{r}
+#| echo: true
+#| eval: false
+weekly <- weekly |> mutate(after4 = pmax(0, week - 4))
+m_piecewise <- lmer(
+  lsas ~ trt * (week0 + after4) + (1 + week0 | id),
+  data = weekly, REML = FALSE)
+```
+
+Same random effects; different fixed effects for time.
+
+## Compare the same visit-8 treatment contrast
+
+```{r}
+#| label: weekly-contrasts
+#| fig-width: 9
+#| fig-height: 3.7
+#| out-width: "84%"
+contrast_week <- bind_rows(
+  as.data.frame(summary(pairs(emmeans(m_week_linear, ~ trt,
+    at = list(week0 = 7)), reverse = TRUE), infer = c(TRUE, TRUE))) |>
+    mutate(model = "Linear time"),
+  as.data.frame(summary(pairs(emmeans(m_piecewise, ~ trt,
+    at = list(week0 = 7, after4 = 4)), reverse = TRUE), infer = c(TRUE, TRUE))) |>
+    mutate(model = "Piecewise linear"),
+  as.data.frame(summary(pairs(emmeans(m_spline, ~ trt,
+    at = list(week0 = 7)), reverse = TRUE), infer = c(TRUE, TRUE))) |>
+    mutate(model = "Natural spline"),
+  as.data.frame(summary(pairs(emmeans(m_week_factor, ~ trt,
+    at = list(visit = "8")), reverse = TRUE), infer = c(TRUE, TRUE))) |>
+    mutate(model = "Categorical time"))
+ggplot(contrast_week, aes(estimate, model)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "grey55") +
+  geom_errorbarh(aes(xmin = asymp.LCL, xmax = asymp.UCL), height = 0.16) +
+  geom_point(size = 3) +
+  labs(x = "Therapist-guided minus self-guided (LSAS points)", y = NULL) +
+  theme_minimal(base_size = 19) +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+
+```
+
+
+## Discuss: which would you choose? {.smaller}
+
+**Scientific question:** *What is the between-treatment difference at visit 8?*
+
+- Is the assumption of a constant weekly change convincing?
+- What does categorical time gain — and what does it cost?
+
+
+## Evaluating modelling choices {.smaller}
+
+We have explored different ways of modelling change over time. Two important decisions determine our longitudinal model:
+
+| Modelling choice | What are we specifying? | Examples |
+|:--|:--|:--|
+| **Mean structure (fixed effects)** | How average LSAS changes over time | Linear, categorical, piecewise, spline |
+| **Covariance structure (random effects)** | How repeated LSAS measurements within patients are correlated | Random intercept, random slope, intercept–slope covariance |
+
+**Strategy:** Change one part of the model at a time, keeping the other part constant.
+
+- Compare **mean structures** using ML.
+- Compare **random-effects structures** with identical fixed effects, using REML-based AIC.
+
+## Step 1: Compare models of time {.smaller}
+
+Same random effects: `(1 + week0 | id)`; different fixed effects.
+
+All models fitted using ML (`REML = FALSE`).
+
+```{r}
+#| label: compare-time-models
+#| echo: true
+AIC(m_week_linear,
+    m_week_factor,
+    m_piecewise,
+    m_spline)
+```
+
+$$
+\text{AIC} = -2\log(\hat{L}) + 2k
+$$
+**AIC balances fit and complexity. Lower is better.**
+
+- Which model has the lowest AIC?
+- Is the additional flexibility worth the complexity?
+- Does low AIC imply correct specification?
+
+
+## Step 2: Compare covariance structures {.smaller}
+
+Here we have the same linear time fixed effects: `trt * week0`
+
+| Random effects | Correlation structure |
+|:--|:--|
+| `(1 | id)` | Constant correlation (exchangeable CS) |
+| `(1 + week0 || id)` | Depends on visit times; random effects uncorrelated |
+| `(1 + week0 | id)` | Depends on visit times; random effects may correlate |
+
+```{r}
+#| label: covariance-models
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show model code"
+
+m_cov_ri <- lmer(
+  lsas ~ trt * week0 + (1 | id),
+  data = weekly, REML = TRUE)
+
+m_cov_rs0 <- lmer(
+  lsas ~ trt * week0 + (1 + week0 || id),
+  data = weekly, REML = TRUE)
+
+m_cov_rs <- lmer(
+  lsas ~ trt * week0 + (1 + week0 | id),
+  data = weekly, REML = TRUE)
+```
+
+```{r}
+#| label: covariance-aic-preview
+#| echo: true
+#| code-fold: false
+#| output-location: column
+
+AIC(m_cov_ri, m_cov_rs0, m_cov_rs)
+```
+
+**Discussion:** Does adding a slope or estimating its 
+correlation with the intercept improve AIC?
+
+## What correlations do these models imply? {.smaller}
+
+The random-effects structure determines the correlation between repeated measurements.
+
+Let's examine the **model-implied correlation between V1 and subsequent visits**.
+
+```{r}
+#| label: covariance-implied-correlations
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show R code"
+#| fig-width: 10
+#| fig-height: 4.5
+#| out-width: "92%"
+
+model_cor <- function(model, label) {
+  blocks <- VarCorr(model)
+  vc <- as.matrix(Matrix::bdiag(lapply(blocks, as.matrix)))
+  sigma2 <- sigma(model)^2
+
+  t <- 0:7
+  Z <- if (ncol(vc) == 1) {
+    matrix(1, nrow = 8, ncol = 1)
+  } else {
+    cbind(1, t)
+  }
+
+  V <- Z %*% vc %*% t(Z) + diag(sigma2, 8)
+  R <- cov2cor(V)
+
+  tibble(
+    visit = 1:8,
+    correlation = R[1, ],
+    model = label
+  )
+}
+
+cor_data <- bind_rows(
+  model_cor(m_cov_ri, "Random intercept"),
+  model_cor(m_cov_rs0, "Uncorrelated intercept + slope"),
+  model_cor(m_cov_rs, "Correlated intercept + slope")
+)
+
+ggplot(cor_data,
+       aes(visit, correlation, color = model)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 2.5) +
+  scale_x_continuous(breaks = 1:8) +
+  coord_cartesian(ylim = c(0.5, 1)) +
+  labs(
+    x = "Treatment visit",
+    y = "Model-implied correlation with V1",
+    color = NULL
+  ) +
+  theme_minimal(base_size = 19) +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+**Discussion:**
+
+- Why is the correlation with later visits constant in the random-intercept model?
+- How do random slopes affect the pattern?
+
+## The effect of covariance structures on estimates and SE's {.smaller}
+
+```{r}
+#| label: compare-covariance-aic
+#| echo: true
+#| code-fold: false
+
+AIC(m_cov_ri, m_cov_rs0, m_cov_rs)
+```
+
+```{r}
+#| label: compare-covariance-effects
+#| echo: false
+
+get_effect <- function(model, label) {
+  coefs <- coef(summary(model))
+  term <- grep(
+    "trt.*:week0|week0:trt",
+    rownames(coefs), value = TRUE
+  )
+
+  tibble(
+    Model = label,
+    `Trt × Time` = coefs[term, "Estimate"],
+    SE = coefs[term, "Std. Error"]
+  )
+}
+
+bind_rows(
+  get_effect(m_cov_ri, "Random intercept"),
+  get_effect(m_cov_rs0, "Uncorrelated intercept + slope"),
+  get_effect(m_cov_rs, "Correlated intercept + slope")
+) |>
+  mutate(across(c(`Trt × Time`, SE), ~ round(.x, 3))) |>
+  knitr::kable()
+```
+
+
+- Does the treatment-by-time estimate and SE change?
+- What is the interpretation of these estimates? (reminder: Self-guided = 0, therapist-guided = 1.)
+
+
+## Summary model comparison {.smaller}
+
+We have now compared:
+
+- **Mean structures:** How does LSAS change over time?
+- **Covariance structures:** How are measurements within patients correlated?
+
+AIC helps identify which model provides the best relative fit among those considered.
+
+**But the lowest AIC does not guarantee that the model assumptions are satisfied.**
+
+
+## What happens when we add long-term follow-up?
+
+```{r}
+#| label: complete-trajectory-observed
+#| fig-width: 10
+#| fig-height: 4.6
+#| out-width: "90%"
+ggplot(all_means, aes(time_weeks, mean_lsas, color = trt, group = trt)) +
+  geom_line(linewidth = 1.1) + geom_point(size = 2.8) +
+  scale_x_continuous(breaks = c(0, 8, 34, 60),
+                     labels = c("Start", "Post", "6m", "12m")) +
+  labs(x = "Nominal weeks since V1", y = "Observed mean LSAS", color = NULL) +
+  theme_minimal(base_size = 19) +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+**Question:** How would you go about modelling this? 
+
+## Can one slope describe treatment AND follow-up? {.smaller}
+
+```{r}
+#| label: whole-course-model-comparison
+#| fig-width: 10
+#| fig-height: 4.7
+#| out-width: "92%"
+
+obs_means <- all_visits |>
+  mutate(time_weeks = treatment_weeks + followup_weeks) |>
+  group_by(trt, time_weeks) |>
+  summarise(
+    mean_lsas = mean(lsas, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+ggplot(all_pred, aes(time_weeks, estimate, color = trt, group = trt)) +
+  geom_line(linewidth = 1.15) +
+  geom_line(
+    data = obs_means,
+    aes(x = time_weeks, y = mean_lsas, color = trt, group = trt),
+    inherit.aes = FALSE,
+    linetype = "dashed",
+    linewidth = 0.7,
+    alpha = 0.6
+  ) +
+  geom_point(
+    data = obs_means,
+    aes(x = time_weeks, y = mean_lsas, color = trt),
+    inherit.aes = FALSE,
+    size = 2.5
+  ) +
+  facet_wrap(~ model, nrow = 1) +
+  scale_x_continuous(
+    breaks = c(0, 8, 34, 60),
+    labels = c("Start", "Post", "6m", "12m")
+  ) +
+  labs(
+    x = "",
+    y = "Mean LSAS",
+    color = NULL
+  ) +
+  theme_minimal(base_size = 19) +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+**Discussion:** What does a single straight line assume about the rate of change during treatment versus the subsequent year?
+
+## Piecewise follow-up time  {.smaller}
+
+
+- During treatment, the model describes change **per treatment week**.
+- After post-treatment, it describes change **per follow-up week**.
+- The **post-treatment assessment is the junction**: treatment time stops accumulating, and follow-up time starts at zero.
+
+The two time variables let us estimate **two connected linear slopes** instead of forcing one straight line across the whole year.
+
+## Creating piecewise time variables {.smaller}
+
+| Assessment | `treatment_weeks` | `followup_weeks` |
+|:--|--:|--:|
+| V1 | 0 | 0 |
+| V4 | 3 | 0 |
+| V8 | 7 | 0 |
+| **Post-treatment** | **8** | **0** |
+| 6-month follow-up | 8 | 26 |
+| 12-month follow-up | 8 | 52 |
+
+**Post belongs to the end of treatment:** `(8, 0)`.
+
+During follow-up, treatment time stays at 8 while follow-up 
+time increases.
+
+```{r}
+#| label: create-piecewise-time
+#| echo: true
+#| eval: false
+#| code-fold: true
+#| code-summary: "Show R code for creating time variables"
+
+all_visits <- active |>
+  pivot_longer(
+    cols = c(matches("^lsas_v[1-8]$"),
+             lsas_post, lsas_fu6, lsas_fu12),
+    names_to = "source", values_to = "lsas") |>
+  mutate(
+    treatment_weeks = case_when(
+      str_detect(source, "^lsas_v[1-8]$") ~
+        as.numeric(str_remove(source, "lsas_v")) - 1,
+      source %in% c("lsas_post", "lsas_fu6", "lsas_fu12") ~ 8
+    ),
+    followup_weeks = case_when(
+      source == "lsas_fu6" ~ 26,
+      source == "lsas_fu12" ~ 52,
+      TRUE ~ 0
+    ),
+    time_weeks = treatment_weeks + followup_weeks
+  )
+```
+
+## How the piecewise model uses both time variables {.smaller}
+
+```{r}
+#| echo: true
+#| eval: false
+m_all_piece <- lmer(
+  lsas ~ trt * (treatment_weeks + followup_weeks) +
+    (1 + treatment_weeks + followup_weeks | id),
+  data = all_visits, REML = FALSE)
+```
+
+- **Fixed treatment slope:** weekly LSAS change before post-treatment.
+- **Fixed follow-up slope:** weekly LSAS change after post-treatment.
+- **Treatment interactions:** differences between groups in those two slopes.
+- **Random slopes:** patients may have different treatment and follow-up trajectories.
+
+At **post** `(8, 0)`, both segments meet; no artificial jump is fitted.
+
+
+
+## Which model suits the scientific question? {.smaller}
+
+| Analysis goal | A useful candidate |
+|:--|:--|
+| Describe improvement *during* treatment | Linear, piecewise or spline time |
+| Model treatment and maintenance phases | Piecewise time at end of treatment |
+| Estimate the difference at 12 months | Compare prespecified time models at 12 months |
+
+**A spline may also describe the entire curve**, but with widely spaced follow-ups its shape between visits is driven partly by modelling assumptions.
+
+
+## Baseline adjustment in longitudinal models {.smaller}
+
+In randomized trials, patients may differ considerably in symptom severity before treatment.
+
+**Why adjust for baseline?**
+
+- **Improve precision:** Baseline severity may predict subsequent outcomes, reducing unexplained variability.
+- **Account for chance imbalances between randomized groups:** Randomization does not guarantee identical baseline characteristics.
+- **Estimate adjusted treatment differences:** Compare treatment groups at a common baseline severity.
+
+**STEPS example:** We compare two LMMs using all treatment and follow-up assessments, with and without adjustment for screening LSAS.
+
+Our main interest is whether baseline adjustment changes the estimated treatment effects and their precision.
+
+
+## Two longitudinal mixed models {.smaller}
+
+We use a **piecewise linear model** with separate slopes during treatment and follow-up.
+
+```{r}
+#| label: baseline-adjustment-models
+#| echo: true
+#| code-fold: false
+
+# Use the same participants for both models
+baseline_data <- all_visits |> filter(!is.na(lsas_screen)) # making sure that both models use the same data
+
+# Without baseline adjustment
+m_unadjusted <- lmer(
+  lsas ~ trt * (treatment_weeks + followup_weeks) +
+    (1 + treatment_weeks + followup_weeks | id),
+  data = baseline_data,
+  REML = FALSE
+)
+
+# With baseline adjustment
+m_adjusted <- lmer(
+  lsas ~ lsas_screen +
+    trt * (treatment_weeks + followup_weeks) +
+    (1 + treatment_weeks + followup_weeks | id),
+  data = baseline_data,
+  REML = FALSE
+)
+```
+
+Both models have identical random-effects structures.
+
+**The only difference:** The second model adjusts for screening LSAS.
+
+
+## How does baseline adjustment affect the trajectories? {.smaller}
+
+```{r}
+#| label: baseline-adjustment-plot
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show R code"
+#| fig-width: 10
+#| fig-height: 4.5
+#| out-width: "92%"
+
+pred_grid <- tidyr::crossing(
+  trt = levels(all_visits$trt),
+  time_weeks = seq(0, 60, by = 1)
+) |>
+  mutate(
+    trt = factor(trt, levels = levels(all_visits$trt)),
+    treatment_weeks = pmin(time_weeks, 8),
+    followup_weeks = pmax(0, time_weeks - 8),
+    lsas_screen = mean(unique(
+      baseline_data[c("id", "lsas_screen")])$lsas_screen, na.rm = TRUE)
+  )
+
+predictions <- bind_rows(
+  pred_grid |>
+    mutate(
+      estimate = predict(
+        m_unadjusted, newdata = pred_grid,
+        re.form = NA
+      ),
+      model = "Unadjusted"
+    ),
+  pred_grid |>
+    mutate(
+      estimate = predict(
+        m_adjusted, newdata = pred_grid,
+        re.form = NA
+      ),
+      model = "Baseline-adjusted"
+    )
+)
+
+ggplot(predictions,
+       aes(time_weeks, estimate, color = trt)) +
+  geom_line(linewidth = 1.2) +
+  facet_wrap(~ model, nrow = 1) +
+  scale_x_continuous(
+    breaks = c(0, 8, 34, 60),
+    labels = c("V1", "Post", "6m", "12m")
+  ) +
+  labs(
+    x = "Nominal weeks since V1",
+    y = "Model-estimated mean LSAS",
+    color = NULL
+  ) +
+  theme_minimal(base_size = 19) +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+**Discussion:** Does baseline adjustment change the estimated treatment trajectories?
+
+
+## Does baseline adjustment improve precision? {.smaller}
+
+```{r}
+#| label: baseline-adjustment-contrasts
+#| echo: true
+#| code-fold: true
+
+time_points <- list(
+  treatment_weeks = 8,
+  followup_weeks = c(0, 26, 52)
+)
+
+get_contrasts <- function(model, label) {
+  emmeans(
+    model, ~ trt | followup_weeks,
+    at = time_points
+  ) |>
+    contrast(
+      method = list(
+        "Therapist - self" = c(-1, 1)
+      )
+    ) |>
+    as.data.frame() |>
+    mutate(
+      model = label,
+      assessment = c("Post", "6m", "12m")
+    ) |>
+    select(model, assessment, estimate, SE)
+}
+
+bind_rows(
+  get_contrasts(m_unadjusted, "Unadjusted"),
+  get_contrasts(m_adjusted, "Baseline-adjusted")
+) |>
+  mutate(across(c(estimate, SE), ~ round(.x, 2)))
+```
+
+**Questions for discussion:**
+
+- Does adjustment change the estimated treatment difference?
+- Does it reduce the standard error?
+- Why might baseline adjustment improve precision in an RCT?
+
+**Key message:** Baseline adjustment may improve precision by accounting for prognostic differences in initial symptom severity.
+
+## Morning lab: Modelling choices
+
+**Research question:** How do symptom trajectories differ 
+between self-guided and therapist-guided treatment?
+
+1. Explore and compare different ways of modelling time.
+2. Compare alternative random-effects structures.
+3. Investigate the impact of baseline adjustment.
+4. Model change during treatment and follow-up separately.
+
+**Your task:** Choose a model and motivate your choices.
+
+After lunch, we will investigate whether these assumptions 
+are reasonable.
+
+## What does our linear mixed model assume? {.smaller}
+
+| Assumption | What it means in our piecewise model | 
+|---|---|
+| **Correct mean structure** | The mean trajectory is linear within each phase (treatment and follow-up). | 
+| **Normally distributed random effects** | Patient-specific intercepts and slopes follow a multivariate normal distribution. |
+| **Normally distributed residuals** | Conditional on the random effects, residuals have mean zero and are approximately normally distributed. | 
+| **Constant residual variance** | Conditional residual variance is constant across fitted values and measurement occasions. |
+| **Conditional independence** | After accounting for the random effects, residuals are independent within patients (and across patients). |
+
+## Diagnostics: four distinct concerns
+
+1. **Mean structure** — systematically curved residuals
+2. **Variance** — unequal spread over fitted values or visits
+3. **Residual distribution** — heavy tails or marked departures from normality
+4. **Influence** — one participant changes the analysis substantially
+
+**No single diagnostic plot answers every question.**
+
+
+## STEPS: residuals versus fitted values
+
+```{r}
+#| label: steps-residual-plot
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show R code"
+#| fig-width: 9
+#| fig-height: 4.6
+#| out-width: "85%"
+plot(m_all_piece,
+     main = "Residuals versus fitted values")
+```
+
+**Checks:** Is the mean model adequate (no systematic curve)? Is residual spread reasonably constant (no funnel)?
+
+::: {.notes}
+This is the standard plot() method for a fitted lmer model, not a custom ggplot. The default lme4 plot depicts conditional residuals against fitted values. The visual inspection is not a formal test of residual independence.
+:::
+
+## STEPS: normal Q–Q plot of conditional residuals
+
+```{r}
+#| label: steps-qq-plot
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show R code"
+#| fig-width: 8.8
+#| fig-height: 4.6
+#| out-width: "83%"
+qqnorm(resid(m_all_piece), main = "Normal Q-Q: conditional residuals")
+qqline(resid(m_all_piece), col = "firebrick", lwd = 2)
+```
+
+**Checks:** Are the residual quantiles reasonably consistent with a normal distribution? Watch for curvature, asymmetry, and heavy tails.
+
+## STEPS: does residual spread change over time? {.smaller}
+
+```{r}
+#| label: steps-by-visit-plot
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show R code"
+#| fig-width: 9
+#| fig-height: 4.6
+#| out-width: "85%"
+# Absolute residuals versus time (constructed from the model frame)
+mf <- model.frame(m_all_piece)
+time_weeks <- mf$treatment_weeks + mf$followup_weeks
+plot(time_weeks, abs(resid(m_all_piece)))
+lines(lowess(time_weeks, abs(resid(m_all_piece))),
+      col = "red", lwd = 2)
+```
+
+
+
+**Checks:** Does unexplained variation increase or decrease across visits? A systematic pattern suggests nonconstant conditional error variance.
+
+
+## Standard diagnostic commands {.smaller}
+
+```{r}
+#| echo: true
+#| code-fold: false
+#| eval: false
+# Residuals versus fitted values
+plot(m_all_piece)
+
+# Normal Q-Q plot of conditional residuals
+qqnorm(resid(m_all_piece))
+qqline(resid(m_all_piece))
+
+# Absolute residuals versus time (constructed from the model frame)
+mf <- model.frame(m_all_piece)
+time <- mf$treatment_weeks + mf$followup_weeks
+plot(time, abs(resid(m_all_piece)))
+```
+
+**Interpretation:** Curvature -> mean model; funnel -> variance; Q-Q tail departures -> error distribution. These plots answer different questions.
+
+## Random effects: what assumptions are we checking?{.smaller}
+
+Our piecewise model estimates **three patient-level random effects**:
+
+- A random **intercept**: patient-specific LSAS level at V1
+- A random **treatment slope**: patient-specific weekly change during treatment
+- A random **follow-up slope**: patient-specific weekly change after post-treatment
+
+The model assumes these effects have an approximately **multivariate normal distribution** across patients. We can inspect each component, but a plot alone cannot establish that assumption.
+
+**Different question:** normality of *random effects* is not the same as normality of *conditional residuals*.
+
+## STEPS: Q–Q plots of estimated random effects {.smaller}
+
+```{r}
+#| label: steps-random-effects-qq
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show R code"
+#| fig-width: 10.5
+#| fig-height: 5.0
+#| out-width: "94%"
+# lme4 provides an integrated Q-Q display through lattice.
+lattice::qqmath(ranef(m_all_piece, condVar = TRUE))
+```
+
+**Interpretation:** Each panel evaluates the approximate shape of one estimated random-effect distribution: intercept, treatment slope, or follow-up slope.
+
+
+## STEPS: Random-effects covariance and singularity {.smaller}
+
+```{r}
+#| echo: true
+#| code-fold: false
+
+VarCorr(m_all_piece)
+isSingular(m_all_piece)
+```
+
+**What to look for:**
+
+- Random-effect variances close to zero.
+- Correlations between random effects close to -1 or +1.
+- A singular fit (`isSingular() == TRUE`).
+
+**Interpretation:** A singular fit indicates that one or more 
+dimensions of the random-effects covariance structure have 
+approximately zero variance. This may suggest that the 
+random-effects structure is too complex for the available data.
+
+**Note:** Singularity is not a test of normality.
+
+## Mixed-effects models: diagnostic checklist {.smaller}
+
+| Diagnostic | Approach |
+|---|---|
+| Convergence | Inspect convergence warnings |
+| Random-effects structure | `VarCorr()` and `isSingular()` |
+| Mean structure | Residuals vs fitted values and time |
+| Constant residual variance | Residual spread over fitted values and time |
+| Normality of residuals | Q–Q plot of conditional residuals |
+| Normality of random effects | Q–Q plots of estimated random effects |
+| Residual dependence | Within-patient residual autocorrelation |
+
+**Caution:** Random slopes do not necessarily account for
+all within-patient residual correlation.
+
+## Spot the assumption: Dataset A {.smaller}
+
+```{r}
+#| label: broken-a
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show R code"
+#| fig-width: 9
+#| fig-height: 4.5
+#| out-width: "86%"
+
+m_a <- lmer(
+  y ~ trt * time + (1 + time | id),
+  data = broken_a
+)
+
+time <- model.frame(m_a)$time
+
+plot(time, resid(m_a),
+     xlab = "Visit", ylab = "Residual")
+
+abline(h = 0, lty = 2)
+
+lines(lowess(time, resid(m_a)),
+      col = "red", lwd = 2)
+```
+
+**Discussion:** What pattern do you see? Which assumption 
+may be violated?
+
+## Spot the assumption: Dataset B {.smaller}
+
+```{r}
+#| label: broken-b
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show R code"
+#| fig-width: 9
+#| fig-height: 4.5
+#| out-width: "86%"
+
+m_b <- lmer(
+  y ~ trt * time + (1 + time | id),
+  data = broken_b
+)
+
+time <- model.frame(m_b)$time
+
+plot(time, abs(resid(m_b)),
+     xlab = "Visit", ylab = "Absolute residual")
+
+lines(lowess(time, abs(resid(m_b))),
+      col = "red", lwd = 2)
+```
+
+**Discussion:** What pattern do you see? Which assumption 
+may be violated?
+
+## Spot the assumption: Dataset C
+
+```{r}
+#| label: broken-c
+#| echo: true
+#| code-fold: true
+#| code-summary: "Show R code"
+#| fig-width: 9.3
+#| fig-height: 4.5
+#| out-width: "86%"
+
+m_c <- lmer(
+  y ~ trt * time + (1 + time | id),
+  data = broken_c
+)
+
+qqnorm(resid(m_c),
+       main = "Normal Q-Q plot of conditional residuals")
+qqline(resid(m_c), col = "red", lwd = 2)
+```
+
+**Discussion:** What pattern do you see? Which assumption 
+may be violated?
+
+::: {.notes}
+Systematic departures from the reference line in both tails 
+suggest heavy-tailed residuals. Extreme residuals occur more 
+frequently than expected under a normal distribution.
+
+Discuss whether departures from normality are sufficiently 
+severe to affect statistical inference.
+:::
+
+## What if model assumptions are violated? {.smaller}
+
+Two general strategies:
+
+**1. Modify the model**
+
+- Use a more flexible mean structure.
+- Allow heterogeneous residual variance.
+- Reconsider the covariance structure.
+
+**2. Make statistical inference more robust**
+
+- Use cluster-robust standard errors.
+- Account for dependence within participants.
+- Reduce reliance on a correctly specified covariance structure.
+
+**Important:** Robust standard errors do not correct a 
+misspecified mean structure.
+
+## Cluster-robust standard errors {.smaller}
+
+Cluster-robust standard errors allow inference without
+requiring a correctly specified within-participant
+covariance structure.
+
+```{r}
+#| eval: false
+#| echo: true
+#| code-fold: false
+library(clubSandwich)
+
+# Conventional standard errors
+summary(model)
+
+# Cluster-robust standard errors
+coef_test(model, vcov = "CR2", cluster = model.frame(model)$id)
+```
+
+- Coefficient estimates remain unchanged.
+- Standard errors, confidence intervals and p-values may change.
+- Participants are assumed to be independent of one another.
+
+**Caution:** Reliable inference generally requires a 
+sufficient number of independent clusters.
+
+## Afternoon lab: From diagnostics to decisions {.smaller}
+
+You will work with three simulated longitudinal datasets.
+
+For each dataset:
+
+1. Fit a linear mixed model with random intercepts and slopes.
+2. Assess the model assumptions.
+3. Identify potential violations and their consequences.
+4. Propose and implement an appropriate solution.
+5. Compare the results with those from the original model.
+
+
+## End-of-day reflection
+
+1. What is the difference between a **fixed piecewise time trend** and a **patient-specific random slope**?
+2. Why could a single linear trend give a misleading 12-month treatment contrast?
+3. Which diagnostic was most concerning, and what would you do next?
+

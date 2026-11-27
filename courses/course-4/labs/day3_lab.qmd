@@ -1,0 +1,364 @@
+---
+title: "Day 3 lab: Modelling choices and diagnostics"
+subtitle: "Biostatistics IV — Research School in Clinical Psychiatry"
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+execute:
+  message: false
+  warning: true
+---
+
+# Morning lab
+
+**Research question:** How do LSAS trajectories differ between self-guided and therapist-guided treatment?
+
+Use the morning lecture slides as your main resource. Run the provided data preparation code, then write your own analysis code and short interpretations in the spaces below. Complete Exercises 1–3 and 5; Exercise 4 is optional. We will investigate model assumptions after lunch.
+
+## 0. Prepare the data
+
+```{r}
+#| message: false
+library(tidyverse)
+library(lme4)
+library(marginaleffects)
+library(splines)
+
+steps <- read_csv2("data/steps_clean.csv", show_col_types = FALSE) |>
+  mutate(id = factor(id), trt = factor(trt))
+
+active_levels <- c("self-guided", "therapist-guided")
+active <- steps |>
+  filter(trt %in% active_levels) |>
+  mutate(trt = factor(trt, levels = active_levels))
+
+weekly <- active |>
+  pivot_longer(matches("^lsas_v[1-8]$"),
+               names_to = "source", values_to = "lsas") |>
+  mutate(week = as.integer(str_remove(source, "lsas_v")),
+         week0 = week - 1,
+         visit = factor(week, levels = 1:8),
+         after4 = pmax(0, week - 4))
+
+contrasts(weekly$trt)
+```
+
+Self-guided is the reference group under default treatment contrasts. Therapist-guided is the comparison group. Time is zero at V1. Missing LSAS values are retained; `lmer()` omits rows with missing model variables by default.
+
+Here is a reminder of the mean LSAS levels across time.
+
+```{r}
+weekly_means <- weekly |>
+  group_by(trt, week) |>
+  summarise(mean_lsas = mean(lsas, na.rm = TRUE),
+            n = sum(!is.na(lsas)), .groups = "drop")
+
+ggplot(weekly_means, aes(week, mean_lsas, color = trt)) +
+  geom_line() + geom_point() +
+  scale_x_continuous(breaks = 1:8) +
+  labs(x = "Treatment visit", y = "Observed mean LSAS", color = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+```
+
+## 1. Choose a mean structure
+
+### 1.1 Fit and compare models
+
+- Model 1: Linear time
+
+- Model 2: Non-linear time (piecewise, spline, or categorical time)
+
+Choose an appropriate estimation method, check the `summary()` of both models compare models using the `AIC()` function.
+
+```{r}
+# Here is starter code for the linear model, also add your other model here
+lin_mod <- lmer(lsas ~trt*week0 + (1+ week0|id), data = weekly, REML = FALSE)
+summary(lin_mod)
+AIC(lin_mod)
+
+```
+
+### 1.2 Compare estimated trajectories
+
+Compare the estimated trajectories using the `plot_predictions()` function from the `marginaleffects` package.
+
+```{r}
+# plot your models using the marginaleffects package, here is starter code for the linear model 
+library(marginaleffects)
+
+plot_predictions(
+  lin_mod,
+  condition = c("week0", "trt"),
+  re.form = NA
+) 
+```
+
+### 1.3 Compare treatment differences at V8
+
+Use the `comparisons()` function from the `marginaleffects` package to to estimate the therapist-guided minus self-guided difference at V8, with a 95% confidence interval, for each model.
+
+```{r}
+# Starter code for the linear model
+
+comparisons(
+  lin_mod,
+  variables = "trt",
+  newdata = datagrid(week0 = 0:7),
+  re.form = NA
+)
+```
+
+**Optional:** Try to use the model coefficients to calculate the same treatment constrast.
+
+```{r}
+# write here how you would get the contrast from the coefficients of the linear model
+```
+
+**Discuss:** Which model has the lowest AIC? How do the fitted trajectories and V8 estimates differ? Which model would you prefer, and why?
+
+*Write your answer here.*
+
+## 2. Choose a covariance structure
+
+In the code above, you used correlated random intercept and slopes. Use linear time and fit models with:
+
+1.  A random intercept.
+2.  A random intercept and slope.
+
+Compare them using the `AIC()` function, and see what happens to the estimate and standard errors using the `summary()` function.
+
+```{r}
+# Write your code here.
+```
+
+**Discuss:** Which model fits best by AIC? Does the estimated difference in weekly LSAS change (therapist-guided minus self-guided) change? Does its precision change?
+
+*Write your answer here.*
+
+## 3. Investigate baseline adjustment
+
+Compare two otherwise identical linear time models with correlated random intercept and slope, with and without adjustment for screening LSAS (the variable is called `lsas_screen`)
+
+```{r}
+# Write your code here.
+```
+
+**Discuss:** Does adjustment change the estimate, its precision, or both? Why might baseline adjustment be useful in a randomised trial? Does it necessarily improve precision for a treatment-by-time interaction?
+
+*Write your answer here.*
+
+## 4. Extend to follow-up (optional)
+
+The two time variables are provided below. Treatment time stops at 8 weeks, and follow-up time starts at post-treatment. These are nominal assessment times.
+
+```{r}
+all_visits <- active |>
+  pivot_longer(cols = c(matches("^lsas_v[1-8]$"),
+                        lsas_post, lsas_fu6, lsas_fu12),
+               names_to = "source", values_to = "lsas") |>
+  mutate(treatment_weeks = case_when(
+    str_detect(source, "^lsas_v[1-8]$") ~
+      as.numeric(str_remove(source, "lsas_v")) - 1,
+    TRUE ~ 8),
+    followup_weeks = case_when(
+      source == "lsas_fu6" ~ 26,
+      source == "lsas_fu12" ~ 52,
+      TRUE ~ 0),
+    time_weeks = treatment_weeks + followup_weeks)
+
+all_visits |>
+  distinct(source, treatment_weeks, followup_weeks, time_weeks) |>
+  arrange(time_weeks)
+```
+
+Fit a piecewise model allowing different treatment-group slopes during treatment and follow-up, with patient-specific intercepts and slopes. Use the lecture examples. Check for convergence warnings and singularity.
+
+```{r}
+# Write your model code here.
+```
+
+Estimate treatment differences at post-treatment, 6 months and 12 months, using the appropriate combination of the two time variables using `contrasts()`.
+
+```{r}
+# Write your contrast code here.
+```
+
+**Discuss:** What do the two treatment-by-time interactions mean? Can faster improvement during treatment coexist with similar long-term outcomes? If the model has estimation problems, record them for discussion.
+
+*Write your answer here.*
+
+# Afternoon lab: From diagnostics to decisions
+
+In the morning lab, we investigated how different modelling choices affect our estimates of treatment effects. We will now investigate what happens when model assumptions are violated and consider how to address potential problems.
+
+You will work with three simulated longitudinal datasets. Use the afternoon lecture slides as your main resource, but feel free to consult additional resources.
+
+## 5. Prepare the data
+
+```{r}
+#| message: false
+library(clubSandwich)
+
+dataset_a <- read_csv("data/dataset_a.csv") |>
+  mutate(id = factor(id), trt = factor(trt))
+
+dataset_b <- read_csv("data/dataset_b.csv") |>
+  mutate(id = factor(id), trt = factor(trt))
+
+dataset_c <- read_csv("data/dataset_c.csv") |>
+  mutate(id = factor(id), trt = factor(trt))
+
+head(dataset_a)
+```
+
+All three datasets contain the following variables:
+
+| Variable | Description              |
+|----------|--------------------------|
+| `id`     | Participant identifier   |
+| `trt`    | Treatment group (A or B) |
+| `time`   | Assessment time (0–5)    |
+| `y`      | Continuous outcome       |
+
+For each dataset, start with a linear mixed-effects model with linear time, a treatment-by-time interaction, and correlated random intercepts and slopes.
+
+## 6. Dataset A
+
+### 6.1 Fit the initial model
+
+```{r}
+# Starter code
+model_a <- lmer(
+  y ~ trt * time + (1 + time | id),
+  data = dataset_a,
+  REML = FALSE
+)
+
+summary(model_a)
+```
+
+### 6.2 Assess model assumptions
+
+Use the diagnostic approaches introduced in the lecture. Investigate whether the model assumptions appear reasonable.
+
+```{r}
+# Write your diagnostic code here.
+```
+
+**Discuss:** Do you identify any potential problems? Which model assumptions may be violated? What consequences could this have for your analysis?
+
+*Write your answer here.*
+
+### 6.3 Address the problem
+
+If you identify a problem, propose and implement a solution. Explain why you think it is appropriate.
+
+```{r}
+# Write your code here.
+```
+
+### 6.4 Evaluate your solution
+
+Compare your revised analysis with the original analysis. Consider model diagnostics, coefficient estimates, standard errors and model fit, where appropriate.
+
+```{r}
+# Write your code here.
+```
+
+**Discuss:** Has your solution addressed the assumption violation itself or its consequences for statistical inference? Which analysis would you prefer, and why?
+
+*Write your answer here.*
+
+## 7. Dataset B
+
+### 7.1 Fit the initial model
+
+Fit the same initial model as for Dataset A.
+
+```{r}
+# Write your model code here.
+```
+
+### 7.2 Assess model assumptions
+
+```{r}
+# Write your diagnostic code here.
+```
+
+**Discuss:** Do you identify any potential problems? Which model assumptions may be violated? What consequences could this have for your analysis?
+
+*Write your answer here.*
+
+### 7.3 Address the problem
+
+If you identify a problem, propose and implement a solution. Explain why you think it is appropriate.
+
+```{r}
+# Write your code here.
+```
+
+### 7.4 Evaluate your solution
+
+Compare your revised analysis with the original analysis.
+
+```{r}
+# Write your code here.
+```
+
+**Discuss:** Has your solution addressed the assumption violation itself or its consequences for statistical inference? Which analysis would you prefer, and why?
+
+*Write your answer here.*
+
+## 8. Dataset C
+
+### 8.1 Fit the initial model
+
+Fit the same initial model as for Datasets A and B.
+
+```{r}
+# Write your model code here.
+```
+
+### 8.2 Assess model assumptions
+
+```{r}
+# Write your diagnostic code here.
+```
+
+**Discuss:** Do you identify any potential problems? Which model assumptions may be violated? What consequences could this have for your analysis?
+
+*Write your answer here.*
+
+### 8.3 Address the problem
+
+Consider whether the identified problems warrant a change to your analysis. If so, propose and implement a solution.
+
+```{r}
+# Write your code here.
+```
+
+### 8.4 Evaluate your solution
+
+Compare your revised analysis with the original analysis, if applicable.
+
+```{r}
+# Write your code here.
+```
+
+**Discuss:** Does every departure from a model assumption require a change to the analysis? Which analysis would you prefer, and why?
+
+*Write your answer here.*
+
+## 9. End-of-day reflection
+
+Reflect on what you have learned during today's lecture and labs.
+
+- How can the choice of mean structure affect estimates of treatment effects?
+- How can the choice of covariance structure affect statistical inference?
+- What is the difference between correcting model misspecification and making inference more robust?
+- When might it be reasonable to retain a model despite departures from its assumptions?
+
+*Write a short reflection here.*
