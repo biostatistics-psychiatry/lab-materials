@@ -11,7 +11,7 @@ execute:
   warning: true
 ---
 
-# Morning lab
+# Morning lab: Chosing between fixed and random effects
 
 **Research question:** How do LSAS trajectories differ between self-guided and therapist-guided treatment?
 
@@ -26,7 +26,7 @@ library(lme4)
 library(marginaleffects)
 library(splines)
 
-steps <- read_csv2("data/steps_clean.csv", show_col_types = FALSE) |>
+steps <- read_csv2("../data/steps_clean.csv", show_col_types = FALSE) |>
   mutate(id = factor(id), trt = factor(trt))
 
 active_levels <- c("self-guided", "therapist-guided")
@@ -202,13 +202,13 @@ You will work with three simulated longitudinal datasets. Use the afternoon lect
 #| message: false
 library(clubSandwich)
 
-dataset_a <- read_csv("data/dataset_a.csv") |>
+dataset_a <- read_csv("../data/dataset_a.csv") |>
   mutate(id = factor(id), trt = factor(trt))
 
-dataset_b <- read_csv("data/dataset_b.csv") |>
+dataset_b <- read_csv("../data/dataset_b.csv") |>
   mutate(id = factor(id), trt = factor(trt))
 
-dataset_c <- read_csv("data/dataset_c.csv") |>
+dataset_c <- read_csv("../data/dataset_c.csv") |>
   mutate(id = factor(id), trt = factor(trt))
 
 head(dataset_a)
